@@ -42,7 +42,7 @@ details.hint summary { color: #9a4824; cursor: pointer; }
 export async function renderStudy(app, deckId) {
   const settings = await getSettings();
   setSoundsEnabled(settings.soundEffects);
-  const f = makeFsrs(settings);
+  const f = await makeFsrs(settings);
   const decks = await db.decks.toArray();
   const deck = decks.find((d) => d.id === deckId);
   if (!deck) return navigate('#/');

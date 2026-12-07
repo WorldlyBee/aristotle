@@ -6,7 +6,7 @@ import { convertAnkiCard, makeFsrs, defaultSettings, buildQueues, pickNext, prev
 
 const SQL = await initSqlJs();
 const data = await parseApkg(new Blob([fs.readFileSync('test/fixtures/modern.apkg')]), SQL);
-const f = makeFsrs(defaultSettings);
+const f = await makeFsrs(defaultSettings);
 const cards = data.cards.map((c) => convertAnkiCard(c, data.crt, f));
 for (const c of cards) console.log(c.id, ['new', 'learn', 'review', 'relearn'][c.state], 'due', c.due ? new Date(c.due).toISOString() : '-', 'S', c.stability?.toFixed(2), 'D', c.difficulty?.toFixed(2));
 

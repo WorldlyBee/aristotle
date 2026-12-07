@@ -4,6 +4,10 @@ import { VitePWA } from 'vite-plugin-pwa';
 export default defineConfig({
   // Relative paths so the app works from any GitHub Pages sub-path
   base: './',
+  // The optimiser worker loads its WebAssembly with a top-level await
+  worker: { format: 'es' },
+  build: { target: 'es2022' },
+  optimizeDeps: { exclude: ['@open-spaced-repetition/binding-wasm32-wasip1'] },
   plugins: [
     VitePWA({
       registerType: 'autoUpdate',

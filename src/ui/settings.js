@@ -6,6 +6,8 @@ import { db, getKV, setKV } from '../db.js';
 import { h, icon, toast, dialog } from './dom.js';
 import { navigate } from '../router.js';
 import { applyTheme } from '../theme.js';
+import { optimize, resetWeights, MIN_REVIEWS } from '../optimizer.js';
+import { historyCsv } from '../memory.js';
 import { syncSection, timeAgo } from './syncSettings.js';
 import { getSyncConfig, backupToRepo, listRepoBackups, restoreFromRepo, forgetPulledData, syncNow } from '../sync/sync.js';
 import { connectOpenRouter, keyInfo, accountCredits, OPENROUTER_MODELS, ADD_CREDITS_URL } from '../openrouter.js';
@@ -258,6 +260,7 @@ export async function renderSettings(app) {
         text('revPerDay', 'Max reviews / day', { type: 'number' }),
       ),
       text('retention', 'Desired retention', { type: 'number', hint: 'FSRS target, 0.80–0.97. Higher = more reviews, better recall. 0.9 is a good default.' }),
+      await optimizerSection(s),
       h('div', { class: 'inline' },
         text('learningSteps', 'Learning steps', { hint: 'e.g. 1m 10m' }),
         text('relearningSteps', 'Relearning steps', { hint: 'e.g. 10m' }),
@@ -279,7 +282,7 @@ export async function renderSettings(app) {
               buttons: [{ label: 'Cancel', value: false }, { label: 'Erase', value: true, danger: true }],
             });
             if (!ok) return;
-            await Promise.all([db.decks.clear(), db.notetypes.clear(), db.notes.clear(), db.cards.clear(), db.reviews.clear(), db.media.clear()]);
+            await Promise.all([db.decks.clear(), db.notetypes.clear(), db.notes.clear(), db.cards.clear(), db.reviews.clear(), db.ankiHistory.clear(), db.media.clear()]);
             await forgetPulledData();
             toast('All study data erased');
             navigate('#/');
@@ -288,6 +291,72 @@ export async function renderSettings(app) {
       ),
     )),
   );
+}
+
+/**
+ * "Fit to my memory": trains the FSRS-7 weights on this person's own reviews, in a worker.
+ * Shows how many reviews it has to learn from, live progress, and how much the fit improved.
+ */
+async function optimizerSection(s) {
+  const status = h('p', { class: 'note' });
+  const bar = h('div', { class: 'opt-bar', hidden: true }, h('div'));
+  const { reviews } = await historyCsv();
+  const describe = () => {
+    const custom = s.fsrsWeights?.length === 34;
+    const base = custom
+      ? `Using weights fitted to your memory${s.fsrsOptimizedAt ? ` (${timeAgo(s.fsrsOptimizedAt)}, from ${Number(s.fsrsOptimizedReviews).toLocaleString()} reviews)` : ''}.`
+      : 'Using the standard FSRS-7 weights, fitted on millions of other people’s reviews.';
+    const data = reviews >= MIN_REVIEWS
+      ? ` ${reviews.toLocaleString()} of your reviews are available to learn from.`
+      : ` It needs at least ${MIN_REVIEWS} reviews to learn from; you have ${reviews.toLocaleString()} so far. Re-importing your Anki file brings in your full Anki history.`;
+    status.textContent = base + data;
+  };
+  describe();
+  const run = h('button', {
+    class: 'btn primary',
+    disabled: reviews < MIN_REVIEWS,
+    onclick: async () => {
+      run.disabled = true;
+      bar.hidden = false;
+      const fill = bar.firstChild;
+      fill.style.width = '0%';
+      status.textContent = 'Learning how your memory works… you can keep using the app.';
+      try {
+        const r = await optimize({ onProgress: (done, total) => (fill.style.width = `${Math.round((100 * done) / Math.max(total, 1))}%`) });
+        Object.assign(s, await getSettings());
+        describe();
+        if (r.status === 'improved') {
+          const pct = Math.round((100 * (r.before.logLoss - r.after.logLoss)) / r.before.logLoss);
+          toast(`Fitted to your memory: predictions ${pct}% better`, 6000);
+          status.textContent += ` Last run: ${pct}% better predictions than before (log loss ${r.before.logLoss.toFixed(3)} → ${r.after.logLoss.toFixed(3)}).`;
+        } else if (r.status === 'kept') {
+          toast('Your current weights already fit best, so they were kept', 6000);
+        } else {
+          toast(`Not enough reviews yet (${r.reviews})`);
+        }
+      } catch (err) {
+        console.error(err);
+        toast(`Optimiser failed: ${err.message}`, 8000);
+        describe();
+      } finally {
+        bar.hidden = true;
+        run.disabled = false;
+        reset.hidden = !(s.fsrsWeights?.length === 34);
+      }
+    },
+  }, 'Fit to my memory');
+  const reset = h('button', {
+    class: 'btn',
+    hidden: !(s.fsrsWeights?.length === 34),
+    onclick: async () => {
+      await resetWeights();
+      Object.assign(s, await getSettings());
+      reset.hidden = true;
+      describe();
+      toast('Back to the standard weights');
+    },
+  }, 'Use standard weights');
+  return h('div', { class: 'optimizer' }, status, bar, h('div', { class: 'row-btns' }, run, reset));
 }
 
 async function downloadBackup() {

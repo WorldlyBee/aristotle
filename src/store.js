@@ -2,7 +2,8 @@ import initSqlJs from 'sql.js';
 import sqlWasmUrl from 'sql.js/dist/sql-wasm.wasm?url';
 import { db, getKV, setKV, tombstone } from './db.js';
 import { parseApkg } from './import/apkg.js';
-import { convertAnkiCard, makeFsrs, defaultSettings, dayStart } from './scheduler.js';
+import { convertAnkiCard, makeFsrs, defaultSettings, dayStart, State } from './scheduler.js';
+import { recomputeMemory } from './memory.js';
 
 export const defaultAppSettings = {
   ...defaultSettings,
@@ -39,13 +40,35 @@ let sqlPromise;
 const getSQL = () => (sqlPromise ||= initSqlJs({ locateFile: () => sqlWasmUrl }));
 
 /** Imports an .apkg/.colpkg. Cards you already have keep their local scheduling. */
+/** One card's Anki revlog as history entries (see memory.js). Cramming and reschedules are skipped. */
+function ankiHistoryEntries(c) {
+  const out = [];
+  let fresh = true;
+  for (const r of c.revlog) {
+    const id = `${r.id}-${c.id}`;
+    if (r.type === 4) {
+      if (r.ivl === 0) {
+        out.push({ id, cid: c.id, time: r.id, reset: true });
+        fresh = true;
+      }
+      continue;
+    }
+    if (r.type > 2 || !(r.ease >= 1 && r.ease <= 4)) continue;
+    const state = r.type === 0 ? (fresh ? State.New : State.Learning) : r.type === 1 ? State.Review : State.Relearning;
+    out.push({ id, cid: c.id, time: r.id, rating: r.ease, state, duration: r.time || 0, first: fresh && r.type === 0 });
+    fresh = false;
+  }
+  return out;
+}
+
 export async function importFile(file, onProgress = () => {}) {
   const SQL = await getSQL();
   const data = await parseApkg(file, SQL, onProgress);
   try {
     const settings = await getSettings();
-    const f = makeFsrs(settings);
+    const f = await makeFsrs(settings);
     onProgress(`Saving ${data.notes.length} notes…`);
+    let existingCards;
     await db.transaction('rw', db.decks, db.notetypes, db.notes, db.cards, async () => {
       const localDecks = await db.decks.toArray();
       const existingDecks = new Map(localDecks.map((d) => [d.name, d]));
@@ -76,12 +99,22 @@ export async function importFile(file, onProgress = () => {}) {
       await db.notetypes.bulkPut(data.notetypes);
       await db.notes.bulkPut(data.notes);
 
-      const existingCards = new Set(await db.cards.where('id').anyOf(data.cards.map((c) => c.id)).primaryKeys());
+      existingCards = new Set(await db.cards.where('id').anyOf(data.cards.map((c) => c.id)).primaryKeys());
       const fresh = data.cards
         .filter((c) => !existingCards.has(c.id) && deckIdMap.has(c.did))
         .map((c) => ({ ...convertAnkiCard(c, data.crt, f), did: deckIdMap.get(c.did) }));
       await db.cards.bulkPut(fresh);
     });
+
+    // Keep the Anki review history: FSRS replays it for accurate memory, and the optimiser learns from it
+    onProgress('Saving review history…');
+    const history = data.cards.flatMap((c) => ankiHistoryEntries(c));
+    for (let i = 0; i < history.length; i += 5000) await db.ankiHistory.bulkPut(history.slice(i, i + 5000));
+    // Cards you'd imported before get their memory rebuilt from the now-complete history
+    if (existingCards.size && history.length) {
+      onProgress('Updating memory estimates…');
+      await recomputeMemory({ cids: [...existingCards] });
+    }
 
     let count = 0;
     let batch = [];

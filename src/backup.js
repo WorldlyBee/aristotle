@@ -17,6 +17,7 @@ export async function collectBackupData() {
     notes: await db.notes.toArray(),
     cards: await db.cards.toArray(),
     reviews: await db.reviews.toArray(),
+    ankiHistory: await db.ankiHistory.toArray(), // review history brought in from Anki, for the optimiser
     media: await db.media.toCollection().primaryKeys(),
   };
 }
@@ -40,7 +41,7 @@ export async function exportBackup(onProgress = () => {}) {
  */
 export async function restoreData(data, { clearMedia = true } = {}) {
   const current = await getSettings();
-  const tables = [...SYNCED_TABLES.map((t) => db.table(t)), db.tombstones, db.kv, ...(clearMedia ? [db.media] : [])];
+  const tables = [...SYNCED_TABLES.map((t) => db.table(t)), db.tombstones, db.kv, db.ankiHistory, ...(clearMedia ? [db.media] : [])];
   await db.transaction('rw', tables, async () => {
     await Promise.all([...SYNCED_TABLES.map((t) => db.table(t).clear()), ...(clearMedia ? [db.media.clear()] : [])]);
     // Backups made before sync existed have numeric "revlog" entries
@@ -52,6 +53,10 @@ export async function restoreData(data, { clearMedia = true } = {}) {
       await db.table(t).bulkPut(fresh(rows));
       // Forget earlier deletions of anything we just brought back, or they'd block future updates
       await db.tombstones.bulkDelete(rows.map((r) => `${t}:${r.id}`));
+    }
+    if (data.ankiHistory) {
+      await db.ankiHistory.clear();
+      await db.ankiHistory.bulkPut(data.ankiHistory);
     }
     // Keep the API keys already on this device
     await setKV('settings', { ...data.settings, anthropicKey: current.anthropicKey, openaiKey: current.openaiKey });

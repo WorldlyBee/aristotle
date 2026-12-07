@@ -1,4 +1,4 @@
-import { fsrs, generatorParameters, createEmptyCard, State, Rating } from 'ts-fsrs';
+import { DefaultScheduler, State, Rating } from 'ts-fsrs';
 
 export { State, Rating };
 const DAY = 86_400_000;
@@ -14,18 +14,42 @@ export const defaultSettings = {
   learnAheadMin: 20,
 };
 
+/**
+ * An FSRS-7 scheduler for these settings. Personal weights from the optimiser are used when
+ * present; otherwise FSRS-7's defaults. Learning steps are kept as set (as in Anki), rather than
+ * letting the model replace them.
+ */
 export function makeFsrs(s) {
-  const steps = (str) => str.split(/[\s,]+/).filter((x) => /^\d+(\.\d+)?[mhd]$/.test(x));
-  return fsrs(
-    generatorParameters({
-      request_retention: Number(s.retention) || 0.9,
-      maximum_interval: Number(s.maxIntervalDays) || 36500,
-      enable_fuzz: true,
-      enable_short_term: true,
-      learning_steps: steps(s.learningSteps),
-      relearning_steps: steps(s.relearningSteps),
-    }),
-  );
+  const steps = (str) => String(str || '').split(/[\s,]+/).filter((x) => /^\d+(\.\d+)?[mhd]$/.test(x));
+  return DefaultScheduler({
+    version: 'FSRS-7',
+    weights: s.fsrsWeights?.length === 34 ? s.fsrsWeights : undefined,
+    desiredRetention: Number(s.retention) || 0.9,
+    maximumInterval: Number(s.maxIntervalDays) || 36500,
+    enableFuzz: true,
+    enableShortTerm: true,
+    learningSteps: steps(s.learningSteps),
+    relearningSteps: steps(s.relearningSteps),
+    allowModelOverride: false,
+  });
+}
+
+/**
+ * Memory state after a card's history: [{ time, rating }] in order, where a `reset` entry
+ * (Anki's "forget") starts the card over. Returns null when there is nothing to replay.
+ */
+export function replayMemory(f, history) {
+  let card = null;
+  for (const h of history) {
+    if (h.reset) {
+      card = null;
+      continue;
+    }
+    if (!(h.rating >= 1 && h.rating <= 4)) continue;
+    const now = new Date(h.time);
+    card = f.review({ card: card || f.newCard({ now }), grade: h.rating, now }).card;
+  }
+  return card && { stability: card.stability, stabilityFast: card.stabilityFast, difficulty: card.difficulty };
 }
 
 export function dayStart(now, rolloverHour) {
@@ -34,6 +58,13 @@ export function dayStart(now, rolloverHour) {
   if (d.getTime() > now) d.setDate(d.getDate() - 1);
   return d.getTime();
 }
+
+/** Anki revlog rows → replay history. Type 4 with no interval is a "forget"; 3 is cramming, skipped. */
+export const ankiHistory = (logs) =>
+  logs
+    .filter((r) => r.type <= 4 && r.type !== 3)
+    .map((r) => (r.type === 4 ? (r.ivl === 0 ? { time: r.id, reset: true } : null) : { time: r.id, rating: r.ease }))
+    .filter(Boolean);
 
 const safeJSON = (s) => {
   try {
@@ -52,7 +83,7 @@ export function convertAnkiCard(c, crt, f) {
     buriedUntil: 0, elapsed_days: 0, learning_steps: 0,
   };
   if (c.type === 0) {
-    return { ...base, state: State.New, due: 0, newPos: c.due, stability: 0, difficulty: 0, scheduled_days: 0, last_review: null };
+    return { ...base, state: State.New, due: 0, newPos: c.due, stability: 0, stabilityFast: 0, difficulty: 0, scheduled_days: 0, last_review: null };
   }
   const state = c.type === 1 ? State.Learning : c.type === 3 ? State.Relearning : State.Review;
   // Review dues are day numbers counted from collection creation; learning dues are unix seconds.
@@ -60,71 +91,78 @@ export function convertAnkiCard(c, crt, f) {
   const data = safeJSON(c.data);
   const logs = c.revlog.filter((r) => r.type <= 4);
 
-  let stability, difficulty;
-  if (data.s && data.d) {
-    // Anki already ran FSRS on this card
+  let stability, stabilityFast, difficulty;
+  const replayed = logs[0]?.type === 0 && replayMemory(f, ankiHistory(logs));
+  if (replayed) {
+    // Full history from the first study: replay it through FSRS-7
+    ({ stability, stabilityFast, difficulty } = replayed);
+  } else if (data.s && data.d) {
+    // Anki already ran FSRS on this card (an older version, so the fast trace is estimated)
     stability = data.s;
     difficulty = data.d;
-  } else if (logs.some((r) => r.type <= 3)) {
-    // Replay the review history through FSRS to estimate memory strength
-    let card = createEmptyCard(new Date(logs[0].id));
-    for (const r of logs) {
-      const at = new Date(r.id);
-      if (r.type === 4) {
-        if (r.ivl === 0) card = f.forget(card, at).card;
-      } else if (r.ease >= 1 && r.ease <= 4) {
-        card = f.next(card, at, r.ease).card;
-      }
-    }
-    stability = card.stability;
-    difficulty = card.difficulty;
   } else {
-    // No history at all: rough guess from the old SM-2 ease factor and interval
+    // No usable history: rough guess from the old SM-2 ease factor and interval
     stability = Math.max(c.ivl, 1);
     difficulty = Math.min(10, Math.max(1, 5 + (2500 - (c.factor || 2500)) / 200));
   }
+  stabilityFast ??= stability * 0.8;
   const lastLog = [...logs].reverse().find((r) => r.type <= 3);
   const last_review = data.lrt ? data.lrt * 1000 : lastLog ? lastLog.id : state === State.Review ? due - c.ivl * DAY : Date.now();
   return {
-    ...base, state, due, newPos: 0, stability, difficulty,
+    ...base, state, due, newPos: 0, stability, stabilityFast, difficulty,
     scheduled_days: state === State.Review ? c.ivl : 0, last_review,
   };
 }
 
-const toFsrsCard = (c) => ({
-  due: c.state === State.New ? new Date() : new Date(c.due),
-  stability: c.stability,
-  difficulty: c.difficulty,
-  elapsed_days: c.elapsed_days || 0,
-  scheduled_days: c.scheduled_days,
-  learning_steps: c.learning_steps || 0,
-  reps: c.reps,
-  lapses: c.lapses,
-  state: c.state,
-  last_review: c.last_review ? new Date(c.last_review) : undefined,
-});
+const STATUS = { [State.New]: 'new', [State.Learning]: 'learning', [State.Review]: 'review', [State.Relearning]: 'learning' };
+
+const toFsrsCard = (c, now) => {
+  const isNew = c.state === State.New;
+  return {
+    cardId: String(c.id),
+    state: c.state,
+    scheduleStatus: STATUS[c.state],
+    dueAt: isNew ? now : new Date(c.due),
+    lastReviewAt: c.last_review ? new Date(c.last_review) : null,
+    stability: isNew ? 0 : c.stability,
+    // Cards from before FSRS-7 have no fast trace yet; FSRS-7 starts it at 0.8 × stability
+    stabilityFast: isNew ? 0 : c.stabilityFast || c.stability * 0.8,
+    difficulty: isNew ? 0 : c.difficulty,
+    scheduledDays: c.scheduled_days || 0,
+    learningStep: c.learning_steps || 0,
+    reps: c.reps || 0,
+    lapses: c.lapses || 0,
+  };
+};
 
 const fromFsrsCard = (fc) => ({
-  due: fc.due.getTime(),
+  due: fc.dueAt.getTime(),
   stability: fc.stability,
+  stabilityFast: fc.stabilityFast,
   difficulty: fc.difficulty,
-  elapsed_days: fc.elapsed_days,
-  scheduled_days: fc.scheduled_days,
-  learning_steps: fc.learning_steps,
+  scheduled_days: fc.scheduledDays,
+  learning_steps: fc.learningStep,
   reps: fc.reps,
   lapses: fc.lapses,
   state: fc.state,
-  last_review: fc.last_review ? fc.last_review.getTime() : null,
+  last_review: fc.lastReviewAt ? fc.lastReviewAt.getTime() : null,
 });
 
 /** The four possible outcomes for a card right now, keyed by Rating. */
 export function previewCard(card, f, now = Date.now()) {
-  const preview = f.repeat(toFsrsCard(card), new Date(now));
+  const at = new Date(now);
   const out = {};
-  for (const r of [Rating.Again, Rating.Hard, Rating.Good, Rating.Easy]) {
-    out[r] = { card: { ...card, ...fromFsrsCard(preview[r].card) }, interval: preview[r].card.due.getTime() - now };
+  for (const p of f.preview({ card: toFsrsCard(card, at), now: at })) {
+    out[p.grade] = { card: { ...card, ...fromFsrsCard(p.card) }, interval: p.card.dueAt.getTime() - now };
   }
   return out;
+}
+
+/** How likely the card is to be remembered right now (0–1); null for new cards. */
+export function retrievability(card, f, now = Date.now()) {
+  if (card.state === State.New || !card.last_review) return null;
+  const c = toFsrsCard(card, new Date(now));
+  return f.model.forgettingCurve(c, Math.max(0, (now - card.last_review) / DAY));
 }
 
 export function formatInterval(ms) {

@@ -38,6 +38,9 @@ db.version(2)
     await tx.table('reviews').bulkAdd(old.map(({ id, ...r }) => ({ ...r, id: `${r.time}-${r.cid}`, mod: 1, dirty: 1 })));
   });
 db.version(3).stores({ revlog: null });
+// v4: review history from imported Anki collections, kept on this device only (it can be large, and
+// re-importing brings it back). FSRS uses it to rebuild memory states and to fit personal weights.
+db.version(4).stores({ ankiHistory: 'id, cid' });
 
 export const SYNCED_TABLES = ['decks', 'notetypes', 'notes', 'cards', 'reviews'];
 

@@ -99,7 +99,7 @@ function readCollection(sqldb) {
 
   const revlogByCard = new Map();
   if (tables.has('revlog')) {
-    for (const r of rows(sqldb, 'select id, cid, ease, ivl, type from revlog order by id')) {
+    for (const r of rows(sqldb, 'select id, cid, ease, ivl, type, time from revlog order by id')) {
       if (!revlogByCard.has(r.cid)) revlogByCard.set(r.cid, []);
       revlogByCard.get(r.cid).push(r);
     }

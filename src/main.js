@@ -12,6 +12,7 @@ import { renderSettings } from './ui/settings.js';
 import { getSettings } from './store.js';
 import { requestPersistence } from './db.js';
 import { applyTheme } from './theme.js';
+import { migrateToFsrs7 } from './memory.js';
 import { h, toast } from './ui/dom.js';
 import { startAutoSync, enableSync, parsePairing } from './sync/sync.js';
 import { finishOpenRouterConnect } from './openrouter.js';
@@ -72,4 +73,6 @@ async function pairDevice(payload) {
   startRouter(render);
   registerSW({ immediate: true });
   startAutoSync();
+  // Moving to FSRS-7: rebuild memory states from full histories, quietly, once
+  setTimeout(() => migrateToFsrs7().catch((err) => console.warn('FSRS-7 migration:', err)), 3000);
 })();
