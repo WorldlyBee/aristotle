@@ -71,7 +71,22 @@ async function pairDevice(payload) {
     setTimeout(() => toast(err.message, 6000), 300);
   }
   startRouter(render);
-  registerSW({ immediate: true });
+  registerSW({
+    immediate: true,
+    // An installed app can stay open (or asleep) for days, so also look for a new version
+    // whenever it comes back to the front, and every hour while it's open
+    onRegisteredSW(_url, reg) {
+      if (!reg) return;
+      let last = Date.now();
+      const check = () => {
+        if (Date.now() - last < 10 * 60000 || !navigator.onLine) return;
+        last = Date.now();
+        reg.update().catch(() => {});
+      };
+      document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && check());
+      setInterval(check, 60 * 60000);
+    },
+  });
   startAutoSync();
   // Moving to FSRS-7: rebuild memory states from full histories, quietly, once
   setTimeout(() => migrateToFsrs7().catch((err) => console.warn('FSRS-7 migration:', err)), 3000);
