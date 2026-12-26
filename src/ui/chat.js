@@ -1,4 +1,4 @@
-import { buildCardContext, streamReply } from '../ai.js';
+import { buildCardContext, streamReply, isConnectionError, explainConnectionError } from '../ai.js';
 import { createDictation, speak, stopSpeaking } from '../voice.js';
 import { getSettings } from '../store.js';
 import { h, icon, icons, toast } from './dom.js';
@@ -185,7 +185,7 @@ export class ChatSheet {
   /** Errors before any conversation: say it briefly and get out of the way. */
   fail(msg) {
     if (this.history.length) return this.showError(msg);
-    toast(msg, 4000);
+    toast(msg, Math.max(4000, msg.length * 70)); // long explanations stay up long enough to read
     this.close();
   }
 
@@ -311,7 +311,7 @@ export class ChatSheet {
       try {
         this.context = await buildCardContext({ ...info, deckSummary: await deckSummaryFor(info.deckName), settings });
       } catch (err) {
-        return this.fail(friendlyError(err));
+        return this.fail(await friendlyError(err, settings));
       }
       this.toldRevealed = info.revealed;
     } else if (info.revealed && !this.toldRevealed) {
@@ -385,7 +385,8 @@ export class ChatSheet {
         const i = this.history.indexOf(userEntry);
         if (i >= 0) this.history.splice(i, 1); // let them retry the same question
         if (!this.history.length) userEl.remove();
-        this.fail(friendlyError(err));
+        const msg = await friendlyError(err, settings);
+        if (this.abort === controller) this.fail(msg); // unless they've already asked something else
       }
     } finally {
       this.messages.removeEventListener('touchstart', unpin);
@@ -415,8 +416,9 @@ export class ChatSheet {
   }
 }
 
-function friendlyError(err) {
+async function friendlyError(err, settings) {
   const status = err?.status;
+  if (!status && isConnectionError(err)) return explainConnectionError(settings);
   if (status === 401) return 'Your API key was rejected. Check it in Settings.';
   if (status === 402) return "You're out of AI credit. Add more in Settings → AI tutor → Add credit.";
   if (status === 404) return "That model name wasn't found. Pick another one in Settings.";

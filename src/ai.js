@@ -199,3 +199,36 @@ export async function listModels(settings) {
   for await (const m of client.models.list()) out.push(m.id);
   return out;
 }
+
+const PROVIDER_HOSTS = {
+  anthropic: ['Claude', 'api.anthropic.com'],
+  openai: ['ChatGPT', 'api.openai.com'],
+  openrouter: ['OpenRouter', 'openrouter.ai'],
+};
+
+/** The request never got a readable answer (the SDKs call this a "connection error"). */
+export const isConnectionError = (err) =>
+  /Connection/.test(err?.name || '') || err?.message === 'Connection error.' || (err instanceof TypeError && /fetch|network|load failed/i.test(err.message));
+
+/**
+ * A "connection error" can mean three different things; work out which one and say what to do.
+ * A no-cors request succeeds whenever the host can be reached at all, whatever it answers.
+ */
+export async function explainConnectionError(settings) {
+  const [name, host] = PROVIDER_HOSTS[settings.provider] || PROVIDER_HOSTS.openrouter;
+  if (!navigator.onLine) return "You're offline. The AI needs an internet connection.";
+  let reachable = true;
+  try {
+    await fetch(`https://${host}/`, { mode: 'no-cors', cache: 'no-store', signal: AbortSignal.timeout(8000) });
+  } catch {
+    reachable = false;
+  }
+  if (!reachable) {
+    return `Can't reach ${name} (${host}) from this device. Something is blocking it: often an ad blocker or privacy extension, a VPN, or a school or work network. Allow ${host}, or switch AI provider in Settings.`;
+  }
+  if (settings.provider === 'openai') {
+    // OpenAI's error replies can't be read by browsers, so a refusal looks like a dropped connection
+    return 'ChatGPT turned the request down. That almost always means the API key is wrong or expired, or the OpenAI account has run out of credit. Check them at platform.openai.com, or switch to OpenRouter in Settings.';
+  }
+  return `${name} could be reached, but its answer got cut off on the way back. Try again; if it keeps happening, a VPN or privacy extension may be interfering.`;
+}
